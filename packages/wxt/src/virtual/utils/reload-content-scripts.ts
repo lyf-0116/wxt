@@ -1,30 +1,52 @@
+import type { Browser } from '@wxt-dev/browser';
 import { browser } from 'wxt/browser';
-import { MatchPattern } from 'wxt/utils/match-patterns';
 
+import {
+  isUrlMatchedByContentScript,
+  toArray,
+} from '../../utils/internal/content-script-match';
 import type { ReloadContentScriptPayload } from '../../utils/internal/dev-server-websocket';
 import { logger } from '../../utils/internal/logger';
 
-export function reloadContentScript(payload: ReloadContentScriptPayload) {
+type ContentScript = ReloadContentScriptPayload['contentScript'];
+type RegisteredContentScript = Browser.scripting.RegisteredContentScript;
+
+const pendingReloads = new Set<Promise<void>>();
+
+export function reloadContentScript(payload: ReloadContentScriptPayload): void {
   const manifest = browser.runtime.getManifest();
-  if (manifest.manifest_version == 2) {
-    void reloadContentScriptMv2(payload);
-  } else {
-    void reloadContentScriptMv3(payload);
-  }
+  const promise = (
+    manifest.manifest_version == 2
+      ? reloadContentScriptMv2(payload)
+      : reloadContentScriptMv3(payload)
+  ).catch((err) => {
+    logger.error('Failed to reload content script:', err);
+  });
+  pendingReloads.add(promise);
+  promise.finally(() => pendingReloads.delete(promise));
+}
+
+/** Wait for all content-script reloads currently in flight. */
+export async function waitForPendingContentScriptReloads(): Promise<void> {
+  await Promise.allSettled(pendingReloads);
 }
 
 export async function reloadContentScriptMv3({
+  id,
   registration,
   contentScript,
 }: ReloadContentScriptPayload) {
   if (registration === 'runtime') {
     await reloadRuntimeContentScriptMv3(contentScript);
   } else {
-    await reloadManifestContentScriptMv3(contentScript);
+    await reloadManifestContentScriptMv3(contentScript, id);
   }
 }
 
-type ContentScript = ReloadContentScriptPayload['contentScript'];
+function getDefaultContentScriptId(contentScript: ContentScript): string {
+  const [js] = toArray(contentScript.js);
+  return js ? `wxt:${js}` : 'wxt:content-script';
+}
 
 /**
  * Reloads of one script run one after another. Two reloads that overlap can
@@ -35,14 +57,20 @@ const manifestReloads = new Map<string, Promise<void>>();
 
 export async function reloadManifestContentScriptMv3(
   contentScript: ContentScript,
+  id?: string,
 ) {
-  const id = `wxt:${contentScript.js![0]}`;
-  const previous = manifestReloads.get(id) ?? Promise.resolve();
+  const registrationId =
+    id == null
+      ? getDefaultContentScriptId(contentScript)
+      : id.startsWith('wxt:')
+        ? id
+        : `wxt:${id}`;
+  const previous = manifestReloads.get(registrationId) ?? Promise.resolve();
   const reload = previous.then(() =>
-    reloadManifestContentScriptNow(id, contentScript),
+    reloadManifestContentScriptNow(registrationId, contentScript),
   );
   manifestReloads.set(
-    id,
+    registrationId,
     reload.catch(() => {}),
   );
   return reload;
@@ -56,29 +84,44 @@ async function reloadManifestContentScriptNow(
   const registered = await browser.scripting.getRegisteredContentScripts();
   logger.debug('Existing scripts:', registered);
 
-  const existing = registered.find((cs) => cs.id === id);
+  // Prefer the requested identity, but migrate gracefully from older
+  // registrations that used the first JS file as their identity.
+  const overlapping = registered.filter(
+    (cs) => cs.id.startsWith('wxt:') && sharesAnyFile(cs, contentScript),
+  );
+  const existing = registered.find((cs) => cs.id === id) ?? overlapping[0];
+
+  // Older WXT versions registered each entrypoint separately. If a group is
+  // now being represented by one registration, remove the leftover per-file
+  // registrations so the same script is not injected twice.
+  const staleRegistrations = overlapping.filter((cs) => cs.id !== existing?.id);
+  if (
+    staleRegistrations.length > 0 &&
+    browser.scripting.unregisterContentScripts
+  ) {
+    await browser.scripting.unregisterContentScripts({
+      ids: staleRegistrations.map((cs) => cs.id),
+    });
+  }
+
+  const registration = toRegisteredContentScript(
+    contentScript,
+    existing?.id ?? id,
+    existing?.css,
+  );
 
   if (existing) {
     logger.debug('Updating content script', existing);
-    await browser.scripting.updateContentScripts([
-      {
-        ...contentScript,
-        id,
-        css: contentScript.css ?? [],
-      },
-    ]);
+    await browser.scripting.updateContentScripts([registration]);
   } else {
     logger.debug('Registering new content script...');
-    await browser.scripting.registerContentScripts([
-      {
-        ...contentScript,
-        id,
-        css: contentScript.css ?? [],
-      },
-    ]);
+    await browser.scripting.registerContentScripts([registration]);
   }
 
-  await reloadTabsForContentScript(contentScript);
+  await reloadTabsForContentScript({
+    ...contentScript,
+    css: registration.css,
+  });
 }
 
 export async function reloadRuntimeContentScriptMv3(
@@ -88,11 +131,10 @@ export async function reloadRuntimeContentScriptMv3(
   const registered = await browser.scripting.getRegisteredContentScripts();
   logger.debug('Existing scripts:', registered);
 
-  const matches = registered.filter((cs) => {
-    const hasJs = contentScript.js?.find((js) => cs.js?.includes(js));
-    const hasCss = contentScript.css?.find((css) => cs.css?.includes(css));
-    return hasJs || hasCss;
-  });
+  // Runtime registrations are created by the extension author, so their IDs
+  // are arbitrary. Match them by the generated files instead of requiring the
+  // author to know WXT's internal naming scheme.
+  const matches = registered.filter((cs) => sharesAnyFile(cs, contentScript));
 
   if (matches.length === 0) {
     logger.log(
@@ -103,23 +145,84 @@ export async function reloadRuntimeContentScriptMv3(
   }
 
   await browser.scripting.updateContentScripts(matches);
-  await reloadTabsForContentScript(contentScript);
+  const css = contentScript.css ?? matches.flatMap((cs) => toArray(cs.css));
+  await reloadTabsForContentScript({
+    ...contentScript,
+    css: css.length > 0 ? css : undefined,
+  });
+}
+
+function sharesAnyFile(
+  registered: RegisteredContentScript,
+  contentScript: ContentScript,
+): boolean {
+  const registeredJs = toArray(registered.js);
+  const registeredCss = toArray(registered.css);
+  const js = toArray(contentScript.js);
+  const css = toArray(contentScript.css);
+  return (
+    js.some((file) => registeredJs.includes(file)) ||
+    css.some((file) => registeredCss.includes(file))
+  );
+}
+
+function toRegisteredContentScript(
+  contentScript: ContentScript,
+  id: string,
+  existingCss: string[] | undefined,
+): RegisteredContentScript {
+  // includeGlobs, excludeGlobs, and matchAboutBlank are manifest-only options.
+  // They are used to pick tabs to reload, but must not be passed to the
+  // scripting API.
+  const {
+    includeGlobs: _includeGlobs,
+    excludeGlobs: _excludeGlobs,
+    matchAboutBlank: _matchAboutBlank,
+    ...registered
+  } = contentScript;
+  return {
+    ...registered,
+    id,
+    matches: toArray(contentScript.matches),
+    css: contentScript.css ?? existingCss ?? [],
+  };
 }
 
 async function reloadTabsForContentScript(contentScript: ContentScript) {
   const allTabs = await browser.tabs.query({});
-  const matchPatterns = contentScript.matches.map(
-    (match) => new MatchPattern(match),
-  );
   const matchingTabs = allTabs.filter((tab) => {
     const url = tab.url;
     if (!url) return false;
-    return !!matchPatterns.find((pattern) => pattern.includes(url));
+    return isUrlMatchedByContentScript(url, contentScript);
   });
+
   await Promise.all(
     matchingTabs.map(async (tab) => {
       try {
-        await browser.tabs.reload(tab.id!);
+        const target = { tabId: tab.id! };
+        const css = toArray(contentScript.css);
+        if (css.length > 0 && browser.scripting.insertCSS) {
+          if (browser.scripting.removeCSS) {
+            await browser.scripting
+              .removeCSS({ target, files: css })
+              .catch(() => {});
+          }
+          await browser.scripting.insertCSS({ target, files: css });
+        }
+
+        const js = toArray(contentScript.js);
+        if (js.length > 0 && browser.scripting.executeScript) {
+          // Re-run the updated files in the existing page. A full navigation
+          // can race the registration update and keep serving the previous
+          // version from the browser's cache.
+          await browser.scripting.executeScript({
+            target,
+            files: js,
+            world: contentScript.world,
+          });
+        } else {
+          await browser.tabs.reload(tab.id!, { bypassCache: true });
+        }
       } catch (err) {
         logger.warn('Failed to reload tab:', err);
       }
@@ -130,5 +233,7 @@ async function reloadTabsForContentScript(contentScript: ContentScript) {
 export async function reloadContentScriptMv2(
   _payload: ReloadContentScriptPayload,
 ) {
-  throw Error('TODO: reloadContentScriptMv2');
+  // MV2 content scripts are declared in the manifest, so the only way to pick
+  // up rebuilt files is to reload the extension itself.
+  await browser.runtime.reload();
 }

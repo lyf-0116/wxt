@@ -623,6 +623,8 @@ export interface WxtDevServer
 }
 
 export interface ReloadContentScriptPayload {
+  /** Stable registration identity for WXT-managed content scripts. */
+  id?: string;
   registration?: BaseContentScriptEntrypointOptions['registration'];
   contentScript: Omit<Browser.scripting.RegisteredContentScript, 'id'>;
 }

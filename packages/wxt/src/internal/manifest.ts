@@ -5,7 +5,7 @@ import type { Browser } from '@wxt-dev/browser';
 import defu from 'defu';
 
 import {
-  hashContentScriptOptions,
+  groupContentScriptsByOptions,
   mapWxtOptionsToContentScript,
 } from '../internal-utils/content-script-utils';
 import { ContentSecurityPolicy } from '../internal-utils/csp-utils';
@@ -22,6 +22,7 @@ import type {
   PopupEntrypoint,
   SidepanelEntrypoint,
 } from '../types';
+import { toArray } from '../utils/internal/content-script-match';
 import { getPackageJson } from './package';
 import { addDiscoveredThemeIcons } from './theme-icons';
 import { wxt } from './wxt';
@@ -403,49 +404,41 @@ function addEntrypoints(
   if (contentScripts?.length) {
     const cssMap = getContentScriptsCssMap(buildOutput, contentScripts);
 
-    // Don't add content scripts to the manifest in dev mode for MV3 - they're managed and reloaded
-    // at runtime
-    if (wxt.config.command === 'serve' && wxt.config.manifestVersion === 3) {
-      contentScripts.forEach((script) => {
-        script.options.matches?.forEach((matchPattern) => {
-          addHostPermission(manifest, matchPattern);
-        });
+    // Content scripts registered at runtime (and all scripts in MV3 dev mode,
+    // where WXT manages the registration) need host permissions.
+    const scriptsNeedingHostPermissions =
+      wxt.config.command === 'serve' && wxt.config.manifestVersion === 3
+        ? contentScripts
+        : contentScripts.filter(
+            (script) => script.options.registration === 'runtime',
+          );
+    scriptsNeedingHostPermissions.forEach((script) => {
+      toArray(script.options.matches).forEach((matchPattern) => {
+        addHostPermission(manifest, matchPattern);
       });
-    } else {
+    });
+
+    // Don't add content scripts to the manifest in dev mode for MV3 - they're
+    // managed and reloaded at runtime.
+    if (wxt.config.command !== 'serve' || wxt.config.manifestVersion !== 3) {
       // Manifest scripts
-      const hashToEntrypointsMap = contentScripts
-        .filter((cs) => cs.options.registration !== 'runtime')
-        .reduce((map, script) => {
-          const hash = hashContentScriptOptions(script.options);
-          if (map.has(hash)) map.get(hash)?.push(script);
-          else map.set(hash, [script]);
-          return map;
-        }, new Map<string, ContentScriptEntrypoint[]>());
-      const manifestContentScripts = Array.from(
-        hashToEntrypointsMap.values(),
-      ).map((scripts) =>
+      const manifestContentScripts = groupContentScriptsByOptions(
+        contentScripts.filter(
+          (script) => script.options.registration !== 'runtime',
+        ),
+      ).map((group) =>
         mapWxtOptionsToContentScript(
-          scripts[0].options,
-          scripts.map((entry) =>
+          group.options,
+          group.entrypoints.map((entry) =>
             getEntrypointBundlePath(entry, wxt.config.outDir, '.js'),
           ),
-          getContentScriptCssFiles(scripts, cssMap),
+          getContentScriptCssFiles(group.entrypoints, cssMap),
         ),
       );
       if (manifestContentScripts.length > 0) {
         manifest.content_scripts ??= [];
         manifest.content_scripts.push(...manifestContentScripts);
       }
-
-      // Runtime content scripts
-      const runtimeContentScripts = contentScripts.filter(
-        (cs) => cs.options.registration === 'runtime',
-      );
-      runtimeContentScripts.forEach((script) => {
-        script.options.matches?.forEach((matchPattern) => {
-          addHostPermission(manifest, matchPattern);
-        });
-      });
     }
 
     const contentScriptCssResources = getContentScriptCssWebAccessibleResources(
@@ -594,10 +587,9 @@ export function getContentScriptCssWebAccessibleResources(
       ...(wxt.config.browser !== 'firefox' && wxt.config.browser !== 'safari'
         ? { use_dynamic_url: true }
         : {}),
-      matches:
-        script.options.matches?.map((matchPattern) =>
-          stripPathFromMatchPattern(matchPattern),
-        ) ?? [],
+      matches: toArray(script.options.matches).map((matchPattern) =>
+        stripPathFromMatchPattern(matchPattern),
+      ),
     });
   });
 

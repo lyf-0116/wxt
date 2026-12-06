@@ -1,3 +1,6 @@
+import type { Browser } from '@wxt-dev/browser';
+
+import type { ContentScriptMatchOptions } from './content-script-match';
 import { logger } from './logger';
 
 interface WebSocketMessage {
@@ -71,10 +74,13 @@ export function getDevServerWebSocket(): WxtWebSocket {
 }
 
 export interface ReloadContentScriptPayload {
+  /** Stable registration identity for WXT-managed content scripts. */
+  id?: string;
   registration?: 'manifest' | 'runtime';
-  contentScript: {
-    matches: string[];
-    js?: string[];
-    css?: string[];
-  };
+  contentScript: Omit<
+    Browser.scripting.RegisteredContentScript,
+    'id' | 'matches'
+  > & {
+    matches: string | string[];
+  } & ContentScriptMatchOptions;
 }

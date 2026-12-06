@@ -6,6 +6,9 @@ import { withLock } from 'superlock';
 import { filterTruthy, toArray } from '../internal-utils/array-utils';
 import {
   getContentScriptJs,
+  getContentScriptGroupRegistrationId,
+  getContentScriptRegistrationId,
+  groupContentScriptsByOptions,
   mapWxtOptionsToRegisteredContentScript,
 } from '../internal-utils/content-script-utils';
 import {
@@ -130,7 +133,12 @@ export function createFileReloader(server: WxtDevServer) {
 
         // Perform reloads
         if (hasNewEntrypoints || changes.type === 'extension-reload') {
-          server.reloadExtension();
+          reloadContentScripts(newOutput.steps, server);
+          // `reloadContentScripts` reloads the extension itself for MV2. Only
+          // MV3 needs an explicit extension reload here.
+          if (wxt.config.manifestVersion === 3) {
+            server.reloadExtension();
+          }
           wxt.logger.success(`Reloaded extension`);
         } else if (changes.type === 'html-reload') {
           const { reloadedNames } = reloadHtmlPages(rebuildGroups, server);
@@ -256,25 +264,72 @@ export function reloadContentScripts(
   server: WxtDevServer,
 ) {
   if (wxt.config.manifestVersion === 3) {
-    steps.forEach((step) => {
-      if (server.currentOutput == null) return;
+    if (server.currentOutput == null) return;
 
-      const entry = step.entrypoints;
-      if (Array.isArray(entry) || entry.type !== 'content-script') return;
+    const stepEntries = steps
+      .flatMap((step) => toArray(step.entrypoints))
+      .filter((entry) => entry.type === 'content-script');
+    const changedEntries = new Set(stepEntries);
+    if (changedEntries.size === 0) return;
 
-      const js = getContentScriptJs(wxt.config, entry);
-      const cssMap = getContentScriptsCssMap(server.currentOutput, [entry]);
-      const css = getContentScriptCssFiles([entry], cssMap);
+    const outputEntries = server.currentOutput.steps
+      .flatMap((step) => toArray(step.entrypoints))
+      .filter((entry) => entry.type === 'content-script');
+    const allContentScripts = Array.from(
+      new Map(
+        [...outputEntries, ...stepEntries].map((entry) => [
+          entry.inputPath,
+          entry,
+        ]),
+      ).values(),
+    );
+    const cssMap = getContentScriptsCssMap(
+      server.currentOutput,
+      allContentScripts,
+    );
+
+    // In production, scripts with identical manifest options are combined into
+    // one declaration. Group them the same way in dev, so adding or removing a
+    // sibling does not change which registration the other siblings belong to.
+    const manifestGroups = groupContentScriptsByOptions(
+      allContentScripts.filter(
+        (entry) => entry.options.registration !== 'runtime',
+      ),
+    );
+    manifestGroups.forEach((group) => {
+      if (!group.entrypoints.some((entry) => changedEntries.has(entry))) return;
 
       server.reloadContentScript({
-        registration: entry.options.registration,
+        id: getContentScriptGroupRegistrationId(group.entrypoints),
+        registration: 'manifest',
         contentScript: mapWxtOptionsToRegisteredContentScript(
-          entry.options,
-          js,
-          css,
+          group.options,
+          group.entrypoints.flatMap((entry) =>
+            getContentScriptJs(wxt.config, entry),
+          ),
+          getContentScriptCssFiles(group.entrypoints, cssMap),
         ),
       });
     });
+
+    // Runtime-registered scripts are not managed by WXT, so send them one at a
+    // time and let the background find the author's registration by file path.
+    allContentScripts
+      .filter(
+        (entry) =>
+          entry.options.registration === 'runtime' && changedEntries.has(entry),
+      )
+      .forEach((entry) => {
+        server.reloadContentScript({
+          id: getContentScriptRegistrationId(entry),
+          registration: 'runtime',
+          contentScript: mapWxtOptionsToRegisteredContentScript(
+            entry.options,
+            getContentScriptJs(wxt.config, entry),
+            getContentScriptCssFiles([entry], cssMap),
+          ),
+        });
+      });
   } else {
     server.reloadExtension();
   }
